@@ -9,9 +9,9 @@ let chartInstance = null;
 /**
  * Format a raw VND amount into a human-readable string (triệu / tỷ).
  * @param {number} amount  raw VND value
- * @param {number} decimals decimal places (default 0)
+ * @param {number} decimals decimal places (default 2)
  */
-function fmt(amount, decimals = 0) {
+function fmt(amount, decimals = 2) {
   if (amount === 0) return '0';
   const m = amount / 1e6; // convert to triệu
   return m.toLocaleString('vi-VN', {
@@ -23,8 +23,8 @@ function fmt(amount, decimals = 0) {
 /** Format triệu value compactly for chart labels. */
 function fmtShort(amount) {
   const m = amount / 1e6;
-  if (m >= 1000) return (m / 1000).toLocaleString('vi-VN', { maximumFractionDigits: 1 }) + ' tỷ';
-  return m.toLocaleString('vi-VN', { maximumFractionDigits: 0 }) + ' tr';
+  if (m >= 1000) return (m / 1000).toLocaleString('vi-VN', { maximumFractionDigits: 2 }) + ' tỷ';
+  return m.toLocaleString('vi-VN', { maximumFractionDigits: 2 }) + ' tr';
 }
 
 /** Convert triệu input to raw VND. */
@@ -40,8 +40,8 @@ function updatePreview() {
   const val = parseFloat(document.getElementById('totalLoan').value) || 0;
   const raw = trieu(val);
   let text = '';
-  if (raw >= 1e9) text = '= ' + (raw / 1e9).toLocaleString('vi-VN', { maximumFractionDigits: 3 }) + ' tỷ đồng';
-  else if (raw >= 1e6) text = '= ' + (raw / 1e6).toLocaleString('vi-VN') + ' triệu đồng';
+  if (raw >= 1e9) text = '= ' + (raw / 1e9).toLocaleString('vi-VN', { minimumFractionDigits: 2, maximumFractionDigits: 3 }) + ' tỷ đồng';
+  else if (raw >= 1e6) text = '= ' + (raw / 1e6).toLocaleString('vi-VN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' triệu đồng';
   document.getElementById('totalLoanPreview').textContent = text;
 }
 
@@ -161,7 +161,8 @@ function simulate() {
   const totalLoan         = trieu(parseFloat(document.getElementById('totalLoan').value));
   const numLoans          = parseInt(document.getElementById('numLoans').value);
   const loanTerm          = parseInt(document.getElementById('loanTerm').value);
-  const monthlyRate       = parseFloat(document.getElementById('monthlyRate').value) / 100;
+  const annualRate        = parseFloat(document.getElementById('monthlyRate').value) / 100;
+  const monthlyRate       = annualRate / 12;
   const maturityRate      = parseFloat(document.getElementById('maturityRate').value) / 100;
   const monthlyRepayment  = trieu(parseFloat(document.getElementById('monthlyRepayment').value) || 0);
   const simMonths         = parseInt(document.getElementById('simMonths').value);
@@ -298,7 +299,7 @@ function renderChart(results) {
               const interestTotal = items
                 .filter(i => i.dataset.yAxisID === 'yLeft')
                 .reduce((s, i) => s + i.parsed.y, 0);
-              return 'Tổng lãi: ' + interestTotal.toLocaleString('vi-VN', { maximumFractionDigits: 1 }) + ' tr';
+              return 'Tổng lãi: ' + interestTotal.toLocaleString('vi-VN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' tr';
             },
           },
         },
@@ -315,14 +316,14 @@ function renderChart(results) {
           stacked: true,
           beginAtZero: true,
           title: { display: true, text: 'Lãi (triệu đ)' },
-          ticks: { callback: v => v.toLocaleString('vi-VN') + ' tr' },
+          ticks: { callback: v => v.toLocaleString('vi-VN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' tr' },
         },
         yRight: {
           type: 'linear',
           position: 'right',
           beginAtZero: false,
           title: { display: true, text: 'Dư nợ (triệu đ)' },
-          ticks: { callback: v => v.toLocaleString('vi-VN') + ' tr' },
+          ticks: { callback: v => v.toLocaleString('vi-VN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' tr' },
           grid: { drawOnChartArea: false },
         },
       },
