@@ -32,31 +32,25 @@ def get_video_meta_info(video_path):
     ret['height'] = video_streams[0]['height']
     ret['fps'] = eval(video_streams[0]['avg_frame_rate'])
     ret['audio'] = ffmpeg.input(video_path).audio if has_audio else None
-    ret['nb_frames'] = int(video_streams[0]['nb_frames'])
+    # Duration in seconds, used to size the chunks when splitting.
+    try:
+        ret['duration'] = float(probe['format']['duration'])
+    except (KeyError, ValueError):
+        ret['duration'] = float(video_streams[0].get('duration', 0) or 0)
+    # nb_frames is absent on stream-copied segments; fall back to duration*fps.
+    nb_frames = video_streams[0].get('nb_frames')
+    if nb_frames and str(nb_frames).isdigit():
+        ret['nb_frames'] = int(nb_frames)
+    elif ret['fps']:
+        ret['nb_frames'] = int(round(ret['duration'] * ret['fps']))
+    else:
+        ret['nb_frames'] = 0
     return ret
-
-
-def get_sub_video(args, num_process, process_idx):
-    if num_process == 1:
-        return args.input
-    meta = get_video_meta_info(args.input)
-    duration = int(meta['nb_frames'] / meta['fps'])
-    part_time = duration // num_process
-    print(f'duration: {duration}, part_time: {part_time}')
-    os.makedirs(osp.join(args.output, f'{args.video_name}_inp_tmp_videos'), exist_ok=True)
-    out_path = osp.join(args.output, f'{args.video_name}_inp_tmp_videos', f'{process_idx:03d}.mp4')
-    cmd = [
-        args.ffmpeg_bin, '-hide_banner', '-loglevel', 'error', f'-i {args.input}', '-ss',
-        f'{part_time * process_idx}',
-        f'-to {part_time * (process_idx + 1)}' if process_idx != num_process - 1 else '', '-async 1', out_path, '-y'
-    ]
-    subprocess.call(' '.join(cmd), shell=True)
-    return out_path
 
 
 class Reader:
 
-    def __init__(self, args, total_workers=1, worker_idx=0):
+    def __init__(self, args, ss=None, to=None, total_workers=1, worker_idx=0):
         self.args = args
         input_type = mimetypes.guess_type(args.input)[0]
         self.input_type = 'folder' if input_type is None else input_type
@@ -64,17 +58,34 @@ class Reader:
         self.audio = None
         self.input_fps = None
         if self.input_type.startswith('video'):
-            video_path = get_sub_video(args, total_workers, worker_idx)
+            # Grading-style split unit: decode only the [ss, to) time range
+            # straight from the original input -- no intermediate chunk file.
+            # ss/to are absolute times on the input timeline (both None means the
+            # whole video). Because we decode to raw frames anyway, seeking to an
+            # arbitrary second is exact: no keyframe constraint and no extra
+            # re-encode pass, unlike a stream-copy file split.
+            in_kwargs = {}
+            if ss is not None:
+                in_kwargs['ss'] = ss
+            if to is not None:
+                in_kwargs['to'] = to
             self.stream_reader = (
-                ffmpeg.input(video_path).output('pipe:', format='rawvideo', pix_fmt='bgr24',
-                                                loglevel='error').run_async(
-                                                    pipe_stdin=True, pipe_stdout=True, cmd=args.ffmpeg_bin))
-            meta = get_video_meta_info(video_path)
+                ffmpeg.input(args.input, **in_kwargs).output(
+                    'pipe:', format='rawvideo', pix_fmt='bgr24', loglevel='error').run_async(
+                        pipe_stdin=True, pipe_stdout=True, cmd=args.ffmpeg_bin))
+            meta = get_video_meta_info(args.input)
             self.width = meta['width']
             self.height = meta['height']
             self.input_fps = meta['fps']
-            self.audio = meta['audio']
-            self.nb_frames = meta['nb_frames']
+            # Carry the matching audio slice so the writer can mux it back.
+            self.audio = ffmpeg.input(args.input, **in_kwargs).audio if meta['audio'] is not None else None
+            # Frame count for this range -- drives the progress bar.
+            if ss is None and to is None:
+                self.nb_frames = meta['nb_frames']
+            else:
+                start = ss or 0.0
+                end = to if to is not None else meta['duration']
+                self.nb_frames = int(round((end - start) * meta['fps'])) if meta['fps'] else 0
 
         else:
             if self.input_type.startswith('image'):
@@ -170,7 +181,7 @@ class Writer:
         self.stream_writer.wait()
 
 
-def inference_video(args, video_save_path, device=None, total_workers=1, worker_idx=0):
+def inference_video(args, video_save_path, device=None, ss=None, to=None, total_workers=1, worker_idx=0):
     # ---------------------- determine models according to model names ---------------------- #
     args.model_name = args.model_name.split('.pth')[0]
     if args.model_name == 'RealESRGAN_x4plus':  # x4 RRDBNet model
@@ -246,7 +257,7 @@ def inference_video(args, video_save_path, device=None, total_workers=1, worker_
     else:
         face_enhancer = None
 
-    reader = Reader(args, total_workers, worker_idx)
+    reader = Reader(args, ss, to, total_workers, worker_idx)
     audio = reader.get_audio()
     height, width = reader.get_resolution()
     fps = reader.get_fps()
@@ -286,34 +297,66 @@ def run(args):
         os.system(f'ffmpeg -hide_banner -loglevel error -i {args.input} -qscale:v 1 -qmin 1 -qmax 1 -vsync 0  {tmp_frames_folder}/frame%08d.png')
         args.input = tmp_frames_folder
 
-    num_gpus = torch.cuda.device_count()
+    num_gpus = max(torch.cuda.device_count(), 1)
     num_process = num_gpus * args.num_process_per_gpu
     if num_process == 1:
         inference_video(args, video_save_path)
         return
 
+    input_type = mimetypes.guess_type(args.input)[0]
+    is_video = input_type is not None and input_type.startswith('video')
+
     ctx = torch.multiprocessing.get_context('spawn')
     pool = ctx.Pool(num_process)
-    os.makedirs(osp.join(args.output, f'{args.video_name}_out_tmp_videos'), exist_ok=True)
-    pbar = tqdm(total=num_process, unit='sub_video', desc='inference')
-    for i in range(num_process):
-        sub_video_save_path = osp.join(args.output, f'{args.video_name}_out_tmp_videos', f'{i:03d}.mp4')
+    out_tmp_dir = osp.join(args.output, f'{args.video_name}_out_tmp_videos')
+    os.makedirs(out_tmp_dir, exist_ok=True)
+
+    # Build per-worker tasks (kwargs passed to inference_video).
+    if is_video:
+        # Grading-style split unit: divide the duration into num_process equal
+        # time ranges and let each worker decode only its [ss, to) range from the
+        # original input. Guarantees exactly num_process segments cut by seconds,
+        # with no intermediate chunk files and no extra encode pass.
+        meta = get_video_meta_info(args.input)
+        duration = meta['duration']
+        if duration <= 0:
+            print('Could not determine video duration; falling back to single process.')
+            pool.close()
+            pool.join()
+            inference_video(args, video_save_path)
+            return
+        part = duration / num_process
+        tasks = []
+        for i in range(num_process):
+            ss = part * i
+            to = None if i == num_process - 1 else part * (i + 1)
+            tasks.append(dict(ss=ss, to=to))
+    else:
+        # Folder/image input: each worker upscales a slice of the frame list.
+        tasks = [dict(total_workers=num_process, worker_idx=i) for i in range(num_process)]
+
+    num_tasks = len(tasks)
+    out_seg_paths = [osp.join(out_tmp_dir, f'{i:03d}.mp4') for i in range(num_tasks)]
+    pbar = tqdm(total=num_tasks, unit='sub_video', desc='inference')
+    for i, task_kwargs in enumerate(tasks):
+        sub_video_save_path = out_seg_paths[i]
         # Resume: skip sub videos already produced by a previous run.
         if osp.exists(sub_video_save_path) and not args.force:
             pbar.update(1)
             continue
         pool.apply_async(
             inference_video,
-            args=(args, sub_video_save_path, torch.device(i % num_gpus), num_process, i),
+            args=(args, sub_video_save_path, torch.device(i % num_gpus)),
+            kwds=task_kwargs,
             callback=lambda arg: pbar.update(1))
     pool.close()
     pool.join()
 
     # combine sub videos
-    # prepare vidlist.txt
+    # prepare vidlist.txt (absolute paths so concat works regardless of cwd)
     with open(f'{args.output}/{args.video_name}_vidlist.txt', 'w') as f:
-        for i in range(num_process):
-            f.write(f'file \'{args.video_name}_out_tmp_videos/{i:03d}.mp4\'\n')
+        for seg in out_seg_paths:
+            f.write(f"file '{osp.abspath(seg)}'\n")
 
     cmd = [
         args.ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i',
@@ -324,8 +367,6 @@ def run(args):
     # reruns resume only the missing segments. Pass --cleanup to remove them.
     if args.cleanup:
         shutil.rmtree(osp.join(args.output, f'{args.video_name}_out_tmp_videos'))
-        if osp.exists(osp.join(args.output, f'{args.video_name}_inp_tmp_videos')):
-            shutil.rmtree(osp.join(args.output, f'{args.video_name}_inp_tmp_videos'))
         os.remove(f'{args.output}/{args.video_name}_vidlist.txt')
     else:
         print(f'Temp sub-videos kept in: {args.output} (pass --cleanup to remove)')
